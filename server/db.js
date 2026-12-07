@@ -1,4 +1,5 @@
 'use strict';
+const crypto = require('node:crypto');
 // Local SQLite database (one file). Uses the SQLite built into Node.js,
 // so nothing has to be compiled or installed.
 const fs = require('node:fs');
@@ -116,7 +117,42 @@ function open(file) {
   db.exec(SCHEMA);
   const ins = db.prepare('INSERT OR IGNORE INTO settings(key, value) VALUES (?, ?)');
   for (const [k, v] of Object.entries(DEFAULT_SETTINGS)) ins.run(k, v);
+  migrate(db);
   return db;
+}
+
+function hasColumn(db, table, col) {
+  return db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col);
+}
+function addColumn(db, table, col, def) {
+  if (!hasColumn(db, table, col)) { db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`); return true; }
+  return false;
+}
+
+// Bring an older database (or an old backup being restored) up to date.
+function migrate(db) {
+  // Accounts: each person signs in with a username and password.
+  addColumn(db, 'staff', 'username', 'TEXT');
+  addColumn(db, 'staff', 'email', 'TEXT');
+  addColumn(db, 'staff', 'password_hash', 'TEXT');
+  addColumn(db, 'staff', 'recovery_hash', 'TEXT');
+  addColumn(db, 'staff', 'pending', 'INTEGER NOT NULL DEFAULT 0');
+  addColumn(db, 'staff', 'failed_logins', 'INTEGER NOT NULL DEFAULT 0');
+  addColumn(db, 'staff', 'locked_until', 'TEXT');
+  addColumn(db, 'staff', 'created_at', 'TEXT');
+  addColumn(db, 'staff', 'last_login', 'TEXT');
+  db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_staff_username ON staff(username) WHERE username IS NOT NULL');
+  // A device is trusted after someone signs in on it with a password.
+  // Only trusted devices may unlock with a PIN.
+  if (addColumn(db, 'devices', 'trusted', 'INTEGER NOT NULL DEFAULT 0')) {
+    // Devices that were already in use before accounts existed keep working.
+    db.exec('UPDATE devices SET trusted = 1');
+  }
+  addColumn(db, 'devices', 'trusted_by', 'TEXT');
+  addColumn(db, 'sessions', 'kind', "TEXT NOT NULL DEFAULT 'pin'");
+  addColumn(db, 'sessions', 'ip', 'TEXT');
+  // Code that new staff type to sign up to this shop.
+  db.prepare("INSERT OR IGNORE INTO settings(key, value) VALUES ('join_code', ?)").run(String(crypto.randomInt(100000, 1000000)));
 }
 
 // Run fn inside one transaction. Node's SQLite is synchronous, so this

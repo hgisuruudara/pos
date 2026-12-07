@@ -501,16 +501,110 @@ function printRaw(buf) {
 }
 
 // ---------- auth ----------
-const failed = new Map(); // ip -> { n, until }
+// People sign up with a username and password. Signing in with the password
+// trusts the device; after that the person can unlock it with their PIN.
+const PIN_IDLE_MS = 12 * 3600 * 1000;        // PIN sessions end after 12 hours unused
+const PASSWORD_IDLE_MS = 30 * 86400 * 1000;  // password sessions end after 30 days unused
+const SESSION_MAX_MS = 90 * 86400 * 1000;    // and every session after 90 days
+const ACCOUNT_LOCK_AFTER = 5;
+const ACCOUNT_LOCK_MS = 15 * 60 * 1000;
+
+// Simple per-IP limiter: `max` failures within `windowMs` blocks for `windowMs`.
+const limits = new Map();
+function limiter(kind, max, windowMs) {
+  return {
+    check(ip) {
+      const f = limits.get(kind + ip);
+      if (f && f.until > Date.now()) {
+        throw new HttpError(429, `Too many failed tries. Try again in ${Math.ceil((f.until - Date.now()) / 1000)} seconds.`);
+      }
+    },
+    fail(ip) {
+      const now = Date.now();
+      let f = limits.get(kind + ip);
+      if (!f || now - f.start > windowMs) f = { n: 0, start: now, until: 0 };
+      f.n += 1;
+      if (f.n >= max) { f.until = now + windowMs; f.n = 0; f.start = now; }
+      limits.set(kind + ip, f);
+    },
+    ok(ip) { limits.delete(kind + ip); },
+  };
+}
+const pinLimit = limiter('pin', 5, 30 * 1000);
+const passwordLimit = limiter('pw', 20, 15 * 60 * 1000);
+const signupLimit = limiter('signup', 10, 15 * 60 * 1000);
+const clientIp = (req) => req.socket.remoteAddress || '';
+
+function newRecoveryCode() {
+  const abc = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const bytes = crypto.randomBytes(12);
+  let s = '';
+  for (let i = 0; i < 12; i++) s += abc[bytes[i] % abc.length];
+  return `${s.slice(0, 4)}-${s.slice(4, 8)}-${s.slice(8)}`;
+}
+const normCode = (c) => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+function newJoinCode() {
+  return String(crypto.randomInt(100000, 1000000));
+}
+
+function accountLocked(st) {
+  return st.locked_until && Date.parse(st.locked_until) > Date.now();
+}
+function noteFailedLogin(st) {
+  const n = st.failed_logins + 1;
+  const lock = n >= ACCOUNT_LOCK_AFTER ? new Date(Date.now() + ACCOUNT_LOCK_MS).toISOString() : null;
+  db.prepare('UPDATE staff SET failed_logins = ?, locked_until = ? WHERE id = ?').run(lock ? 0 : n, lock, st.id);
+}
+
+function cleanDevice(b) {
+  const deviceId = V.str(b.device_id, 'device_id', 'Device', { required: true, min: 8, max: 64, pattern: /^[A-Za-z0-9-]+$/ });
+  const deviceName = V.str(b.device_name, 'device_name', 'Device name', { max: 40 });
+  return { deviceId, deviceName };
+}
+function registerDevice(deviceId, deviceName, trustBy) {
+  const d = db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceId);
+  if (!d) {
+    const reg = db.prepare('SELECT COALESCE(MAX(reg_no), 0) + 1 AS r FROM devices').get().r;
+    db.prepare('INSERT INTO devices(id, name, reg_no, last_seen, trusted, trusted_by) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(deviceId, deviceName || `Till ${reg}`, reg, nowIso(), trustBy ? 1 : 0, trustBy || null);
+  } else if (trustBy) {
+    db.prepare('UPDATE devices SET name = ?, last_seen = ?, trusted = 1, trusted_by = ? WHERE id = ?').run(deviceName || d.name, nowIso(), trustBy, deviceId);
+  } else {
+    db.prepare('UPDATE devices SET name = ?, last_seen = ? WHERE id = ?').run(deviceName || d.name, nowIso(), deviceId);
+  }
+}
+function startSession(st, deviceId, kind, ip) {
+  const token = crypto.randomBytes(32).toString('hex');
+  db.prepare('INSERT INTO sessions(token, staff_id, device_id, created_at, last_seen, kind, ip) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(token, st.id, deviceId, nowIso(), nowIso(), kind, ip);
+  db.prepare('UPDATE staff SET failed_logins = 0, locked_until = NULL, last_login = ? WHERE id = ?').run(nowIso(), st.id);
+  return { token, device_id: deviceId, name: st.name, role: st.role };
+}
+
 function sessionFrom(req, url) {
   const token = req.headers['x-token'] || url.searchParams.get('token');
-  if (!token) return null;
-  const s = db.prepare(`SELECT s.token, s.device_id, st.id AS staff_id, st.name AS staff_name, st.role, st.active, d.reg_no, d.name AS device_name
-    FROM sessions s JOIN staff st ON st.id = s.staff_id LEFT JOIN devices d ON d.id = s.device_id WHERE s.token = ?`).get(String(token));
-  if (!s || !s.active) return null;
+  if (!token || typeof token !== 'string' || token.length > 100) return null;
+  const s = db.prepare(`SELECT s.token, s.device_id, s.kind, s.created_at, s.last_seen, st.id AS staff_id, st.name AS staff_name,
+    st.username, st.role, st.active, st.pending, d.reg_no, d.name AS device_name, d.trusted
+    FROM sessions s JOIN staff st ON st.id = s.staff_id LEFT JOIN devices d ON d.id = s.device_id WHERE s.token = ?`).get(token);
+  if (!s || !s.active || s.pending) return null;
+  const now = Date.now();
+  const idle = s.kind === 'password' ? PASSWORD_IDLE_MS : PIN_IDLE_MS;
+  if (now - Date.parse(s.last_seen) > idle || now - Date.parse(s.created_at) > SESSION_MAX_MS || !s.trusted) {
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(token);
+    return null;
+  }
+  // Refresh at most once a minute to keep writes low.
+  if (now - Date.parse(s.last_seen) > 60000) {
+    db.prepare('UPDATE sessions SET last_seen = ? WHERE token = ?').run(nowIso(), token);
+    db.prepare('UPDATE devices SET last_seen = ? WHERE id = ?').run(nowIso(), s.device_id);
+  }
   return s;
 }
 function requireOwner(sess) { if (sess.role !== 'owner') throw new HttpError(403, 'Only an owner can do this.'); }
+function endSessions(staffId, exceptToken) {
+  db.prepare('DELETE FROM sessions WHERE staff_id = ? AND token != ?').run(staffId, exceptToken || '');
+}
 
 // ---------- HTTP plumbing ----------
 function send(res, status, body, headers = {}) {
@@ -570,55 +664,138 @@ function serveStatic(req, res, url) {
 const routes = [];
 const route = (method, pattern, handler, opts = {}) => routes.push({ method, pattern, handler, ...opts });
 
-route('GET', /^\/api\/status$/, () => {
+route('GET', /^\/api\/status$/, ({ url }) => {
   const s = getSettings();
-  return { setup_done: db.prepare('SELECT count(*) AS n FROM staff').get().n > 0, shop_name: s.shop_name, version: 1 };
+  const deviceId = url.searchParams.get('device') || '';
+  const d = /^[A-Za-z0-9-]{8,64}$/.test(deviceId) ? db.prepare('SELECT trusted FROM devices WHERE id = ?').get(deviceId) : null;
+  return {
+    setup_done: db.prepare('SELECT count(*) AS n FROM staff').get().n > 0,
+    shop_name: s.shop_name,
+    device_trusted: !!(d && d.trusted),
+    version: 2,
+  };
 }, { open: true });
 
-route('POST', /^\/api\/setup$/, async ({ req }) => {
-  if (db.prepare('SELECT count(*) AS n FROM staff').get().n > 0) throw new HttpError(409, 'Already set up.');
+// Sign up. The first person creates the shop and becomes its owner.
+// Everyone after that needs the shop's join code, and the owner approves them.
+route('POST', /^\/api\/signup$/, async ({ req }) => {
+  const ip = clientIp(req);
+  signupLimit.check(ip);
   const b = await readJson(req);
-  const shop = V.str(b.shop_name, 'shop_name', 'Shop name', { required: true, max: 60 });
-  const owner = V.str(b.owner_name, 'owner_name', 'Your name', { required: true, max: 30 });
-  const pin = V.pin(b.pin);
-  const sample = V.bool(b.sample, 'sample', 'Sample menu');
-  tx(db, () => {
-    setSetting('shop_name', shop);
-    db.prepare("INSERT INTO staff(name, pin_hash, role) VALUES (?, ?, 'owner')").run(owner, hashPin(pin));
-    if (sample) seedSample();
-  });
-  return { ok: true };
-}, { open: true });
-
-route('POST', /^\/api\/login$/, async ({ req }) => {
-  const ip = req.socket.remoteAddress || '';
-  const f = failed.get(ip);
-  if (f && f.until > Date.now()) throw new HttpError(429, `Too many wrong PINs. Try again in ${Math.ceil((f.until - Date.now()) / 1000)} seconds.`);
-  const b = await readJson(req);
-  const pin = String(b.pin || '');
-  const staff = db.prepare('SELECT * FROM staff WHERE active = 1').all().find((s) => checkPin(pin, s.pin_hash));
-  if (!staff) {
-    const cur = failed.get(ip) || { n: 0, until: 0 };
-    cur.n += 1;
-    if (cur.n >= 5) { cur.until = Date.now() + 30000; cur.n = 0; }
-    failed.set(ip, cur);
-    throw new HttpError(401, 'Wrong PIN.');
-  }
-  failed.delete(ip);
-  const deviceId = /^[A-Za-z0-9-]{8,64}$/.test(String(b.device_id || '')) ? String(b.device_id) : crypto.randomUUID();
-  const deviceName = String(b.device_name || '').slice(0, 40) || 'Device';
-  tx(db, () => {
-    const d = db.prepare('SELECT * FROM devices WHERE id = ?').get(deviceId);
-    if (!d) {
-      const reg = db.prepare('SELECT COALESCE(MAX(reg_no), 0) + 1 AS r FROM devices').get().r;
-      db.prepare('INSERT INTO devices(id, name, reg_no, last_seen) VALUES (?, ?, ?, ?)').run(deviceId, deviceName, reg, nowIso());
-    } else {
-      db.prepare('UPDATE devices SET name = ?, last_seen = ? WHERE id = ?').run(deviceName, nowIso(), deviceId);
+  const first = db.prepare('SELECT count(*) AS n FROM staff').get().n === 0;
+  const shop = first ? V.str(b.shop_name, 'shop_name', 'Shop name', { required: true, max: 60 }) : null;
+  if (!first) {
+    const code = V.str(b.join_code, 'join_code', 'Join code', { required: true, max: 10 });
+    const real = getSettings().join_code;
+    if (!real || !crypto.timingSafeEqual(Buffer.from(code.padEnd(10)), Buffer.from(String(real).padEnd(10)))) {
+      signupLimit.fail(ip);
+      V.fail('join_code', 'That join code is not right. Ask the owner for the code in Settings.');
     }
+  }
+  const name = V.str(b.name, 'name', 'Your name', { required: true, max: 30 });
+  if (nameTaken('staff', name, 0, false)) V.fail('name', 'Someone already has that name. Add your last initial.');
+  const username = V.username(b.username);
+  if (db.prepare('SELECT 1 FROM staff WHERE username = ?').get(username)) V.fail('username', 'That username is taken.');
+  const email = V.email(b.email, 'email', 'Email');
+  const password = V.password(b.password, 'password', 'Password', { name: username });
+  if (b.password_confirm !== undefined && b.password_confirm !== b.password) V.fail('password_confirm', 'The two passwords do not match.');
+  const pin = V.pin(b.pin);
+  if (db.prepare('SELECT pin_hash FROM staff').all().some((s) => checkPin(pin, s.pin_hash))) V.fail('pin', 'Someone already uses that PIN. Pick another.');
+  const sample = first && V.bool(b.sample, 'sample', 'Sample menu');
+  const { deviceId, deviceName } = cleanDevice(b);
+  const recovery = newRecoveryCode();
+
+  const st = tx(db, () => {
+    if (first && db.prepare('SELECT count(*) AS n FROM staff').get().n > 0) throw new HttpError(409, 'The shop was just set up. Sign in instead.');
+    if (first) {
+      setSetting('shop_name', shop);
+      setSetting('join_code', newJoinCode());
+    }
+    const id = Number(db.prepare(`INSERT INTO staff(name, username, email, password_hash, recovery_hash, pin_hash, role, pending, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(name, username, email || null, hashPin(password), hashPin(normCode(recovery)), hashPin(pin),
+      first ? 'owner' : 'staff', first ? 0 : 1, nowIso()).lastInsertRowid);
+    if (first) {
+      if (sample) seedSample();
+      registerDevice(deviceId, deviceName, username);
+    }
+    return db.prepare('SELECT * FROM staff WHERE id = ?').get(id);
   });
-  const token = crypto.randomBytes(24).toString('hex');
-  db.prepare('INSERT INTO sessions(token, staff_id, device_id, created_at, last_seen) VALUES (?, ?, ?, ?, ?)').run(token, staff.id, deviceId, nowIso(), nowIso());
-  return { token, device_id: deviceId };
+  signupLimit.ok(ip);
+  if (!first) {
+    broadcast('staff');
+    return { pending: true, recovery_code: recovery };
+  }
+  return { ...startSession(st, deviceId, 'password', ip), recovery_code: recovery };
+}, { open: true });
+
+// Sign in with username and password. This also trusts the device.
+route('POST', /^\/api\/login$/, async ({ req }) => {
+  const ip = clientIp(req);
+  passwordLimit.check(ip);
+  const b = await readJson(req);
+  const username = V.str(b.username, 'username', 'Username', { required: true, max: 120 }).toLowerCase();
+  const password = typeof b.password === 'string' ? b.password : '';
+  if (!password) V.fail('password', 'Password is required.');
+  if (password.length > 128) V.fail('password', 'Wrong username or password.');
+  const { deviceId, deviceName } = cleanDevice(b);
+  const st = db.prepare('SELECT * FROM staff WHERE username = ? OR (email IS NOT NULL AND lower(email) = ?)').get(username, username);
+  if (st && accountLocked(st)) {
+    throw new HttpError(429, `This account is locked after too many wrong passwords. Try again in ${Math.ceil((Date.parse(st.locked_until) - Date.now()) / 60000)} minutes, or use your recovery code.`);
+  }
+  // Check a hash even when the user does not exist, so timing does not reveal usernames.
+  const ok = st && st.password_hash ? checkPin(password, st.password_hash) : (checkPin(password, hashPin('x')), false);
+  if (!ok) {
+    passwordLimit.fail(ip);
+    if (st) noteFailedLogin(st);
+    throw new HttpError(401, 'Wrong username or password.', 'password');
+  }
+  if (st.pending) throw new HttpError(403, 'Your account is waiting for the owner to approve it.');
+  if (!st.active) throw new HttpError(403, 'Your account is switched off. Ask the owner.');
+  passwordLimit.ok(ip);
+  tx(db, () => registerDevice(deviceId, deviceName, st.username));
+  return startSession(st, deviceId, 'password', ip);
+}, { open: true });
+
+// Quick unlock with a PIN, only on a device someone has signed in on with a password.
+route('POST', /^\/api\/login\/pin$/, async ({ req }) => {
+  const ip = clientIp(req);
+  pinLimit.check(ip);
+  const b = await readJson(req);
+  const { deviceId, deviceName } = cleanDevice(b);
+  const d = db.prepare('SELECT trusted FROM devices WHERE id = ?').get(deviceId);
+  if (!d || !d.trusted) throw new HttpError(403, 'This device is not set up yet. Sign in with your username and password first.', 'device');
+  const pin = String(b.pin || '');
+  if (!/^\d{4,8}$/.test(pin)) V.fail('pin', 'The PIN must be 4 to 8 digits.');
+  const st = db.prepare('SELECT * FROM staff WHERE active = 1 AND pending = 0').all().find((s) => checkPin(pin, s.pin_hash));
+  if (!st) {
+    pinLimit.fail(ip);
+    throw new HttpError(401, 'Wrong PIN.', 'pin');
+  }
+  pinLimit.ok(ip);
+  tx(db, () => registerDevice(deviceId, deviceName, null));
+  return startSession(st, deviceId, 'pin', ip);
+}, { open: true });
+
+// Forgot password: the recovery code from sign-up sets a new password.
+route('POST', /^\/api\/forgot$/, async ({ req }) => {
+  const ip = clientIp(req);
+  passwordLimit.check(ip);
+  const b = await readJson(req);
+  const username = V.str(b.username, 'username', 'Username', { required: true, max: 120 }).toLowerCase();
+  const code = V.str(b.recovery_code, 'recovery_code', 'Recovery code', { required: true, max: 20 });
+  const st = db.prepare('SELECT * FROM staff WHERE username = ?').get(username);
+  const ok = st && st.recovery_hash ? checkPin(normCode(code), st.recovery_hash) : (checkPin('x', hashPin('y')), false);
+  if (!ok) {
+    passwordLimit.fail(ip);
+    throw new HttpError(401, 'That username and recovery code do not match.', 'recovery_code');
+  }
+  const password = V.password(b.new_password, 'new_password', 'New password', { name: st.username });
+  const recovery = newRecoveryCode();
+  db.prepare('UPDATE staff SET password_hash = ?, recovery_hash = ?, failed_logins = 0, locked_until = NULL WHERE id = ?')
+    .run(hashPin(password), hashPin(normCode(recovery)), st.id);
+  endSessions(st.id);
+  passwordLimit.ok(ip);
+  return { ok: true, recovery_code: recovery };
 }, { open: true });
 
 route('POST', /^\/api\/logout$/, ({ sess }) => {
@@ -626,10 +803,95 @@ route('POST', /^\/api\/logout$/, ({ sess }) => {
   return { ok: true };
 });
 
-function bootstrap(sess) {
-  const s = getSettings();
+// ---- my account ----
+function needPassword(sess, b) {
+  const st = db.prepare('SELECT * FROM staff WHERE id = ?').get(sess.staff_id);
+  if (!st.password_hash) return st; // older accounts set their first password without one
+  const pw = typeof b.current_password === 'string' ? b.current_password : '';
+  if (!pw) V.fail('current_password', 'Enter your current password.');
+  if (accountLocked(st)) throw new HttpError(429, 'Too many wrong passwords. Try again later.');
+  if (!checkPin(pw, st.password_hash)) { noteFailedLogin(st); V.fail('current_password', 'Your current password is wrong.'); }
+  return st;
+}
+route('GET', /^\/api\/account$/, ({ sess }) => {
+  const st = db.prepare('SELECT * FROM staff WHERE id = ?').get(sess.staff_id);
   return {
-    me: { name: sess.staff_name, role: sess.role, staff_id: sess.staff_id },
+    name: st.name, username: st.username, email: st.email, role: st.role,
+    has_password: !!st.password_hash, has_recovery: !!st.recovery_hash, last_login: st.last_login,
+    signed_in_with: sess.kind,
+  };
+});
+route('PUT', /^\/api\/account$/, async ({ req, sess }) => {
+  const b = await readJson(req);
+  const st = needPassword(sess, b);
+  const username = b.username === undefined ? st.username : V.username(b.username);
+  if (!username) V.fail('username', 'Username is required.');
+  if (db.prepare('SELECT 1 FROM staff WHERE username = ? AND id != ?').get(username, st.id)) V.fail('username', 'That username is taken.');
+  const email = b.email === undefined ? st.email : V.email(b.email, 'email', 'Email') || null;
+  if (email && db.prepare('SELECT 1 FROM staff WHERE lower(email) = lower(?) AND id != ?').get(email, st.id)) V.fail('email', 'Another account uses that email.');
+  const name = b.name === undefined ? st.name : V.str(b.name, 'name', 'Name', { required: true, max: 30 });
+  if (nameTaken('staff', name, st.id, false)) V.fail('name', 'Someone already has that name.');
+  db.prepare('UPDATE staff SET username = ?, email = ?, name = ? WHERE id = ?').run(username, email, name, st.id);
+  return { ok: true };
+});
+route('POST', /^\/api\/account\/password$/, async ({ req, sess }) => {
+  const b = await readJson(req);
+  const st = needPassword(sess, b);
+  if (!st.username) V.fail('username', 'Choose a username first.');
+  const password = V.password(b.new_password, 'new_password', 'New password', { name: st.username });
+  if (st.password_hash && checkPin(password, st.password_hash)) V.fail('new_password', 'The new password must be different from the old one.');
+  const out = { ok: true };
+  if (!st.recovery_hash) {
+    out.recovery_code = newRecoveryCode();
+    db.prepare('UPDATE staff SET recovery_hash = ? WHERE id = ?').run(hashPin(normCode(out.recovery_code)), st.id);
+  }
+  db.prepare('UPDATE staff SET password_hash = ? WHERE id = ?').run(hashPin(password), st.id);
+  endSessions(st.id, sess.token); // sign out everywhere else
+  return out;
+});
+route('POST', /^\/api\/account\/pin$/, async ({ req, sess }) => {
+  const b = await readJson(req);
+  const st = needPassword(sess, b);
+  const pin = V.pin(b.pin);
+  if (db.prepare('SELECT pin_hash FROM staff WHERE id != ?').all(st.id).some((s) => checkPin(pin, s.pin_hash))) V.fail('pin', 'Someone already uses that PIN. Pick another.');
+  db.prepare('UPDATE staff SET pin_hash = ? WHERE id = ?').run(hashPin(pin), st.id);
+  return { ok: true };
+});
+route('POST', /^\/api\/account\/recovery$/, async ({ req, sess }) => {
+  const b = await readJson(req);
+  const st = needPassword(sess, b);
+  const code = newRecoveryCode();
+  db.prepare('UPDATE staff SET recovery_hash = ? WHERE id = ?').run(hashPin(normCode(code)), st.id);
+  return { recovery_code: code };
+});
+
+// ---- devices and join code (owner) ----
+route('GET', /^\/api\/devices$/, ({ sess }) => {
+  requireOwner(sess);
+  return db.prepare('SELECT id, name, reg_no, last_seen, trusted, trusted_by FROM devices ORDER BY reg_no').all()
+    .map((d) => ({ ...d, trusted: !!d.trusted, this_device: d.id === sess.device_id }));
+});
+route('POST', /^\/api\/devices\/([A-Za-z0-9-]{8,64})\/untrust$/, ({ sess, m }) => {
+  requireOwner(sess);
+  const d = db.prepare('SELECT * FROM devices WHERE id = ?').get(m[1]);
+  if (!d) throw new HttpError(404, 'Device not found.');
+  if (d.id === sess.device_id) V.fail('device', 'You cannot remove the device you are using.');
+  db.prepare('UPDATE devices SET trusted = 0 WHERE id = ?').run(d.id);
+  db.prepare('DELETE FROM sessions WHERE device_id = ?').run(d.id);
+  return { ok: true };
+});
+route('POST', /^\/api\/join-code$/, ({ sess }) => {
+  requireOwner(sess);
+  const code = newJoinCode();
+  setSetting('join_code', code);
+  return { join_code: code };
+});
+
+function bootstrap(sess) {
+  const s = { ...getSettings() };
+  if (sess.role !== 'owner') delete s.join_code;
+  return {
+    me: { name: sess.staff_name, role: sess.role, staff_id: sess.staff_id, username: sess.username, signed_in_with: sess.kind },
     device: { id: sess.device_id, reg_no: sess.reg_no, name: sess.device_name },
     settings: s,
     items: db.prepare(`SELECT ${ITEM_COLS} FROM items ORDER BY sort, name`).all().map(itemRow),
@@ -712,17 +974,23 @@ route('PUT', /^\/api\/settings$/, async ({ req, sess }) => {
 // ---- staff ----
 route('GET', /^\/api\/staff$/, ({ sess }) => {
   requireOwner(sess);
-  return db.prepare('SELECT id, name, role, active FROM staff ORDER BY name').all();
+  return db.prepare('SELECT id, name, username, email, role, active, pending, password_hash IS NOT NULL AS has_password, last_login, created_at FROM staff ORDER BY pending DESC, name').all()
+    .map((s) => ({ ...s, active: !!s.active, pending: !!s.pending, has_password: !!s.has_password }));
 });
+// The owner can add someone directly with a starting password.
 route('POST', /^\/api\/staff$/, async ({ req, sess }) => {
   requireOwner(sess);
   const b = await readJson(req);
   const name = V.str(b.name, 'name', 'Name', { required: true, max: 30 });
   if (nameTaken('staff', name, 0, false)) V.fail('name', 'Someone already has that name.');
+  const username = V.username(b.username);
+  if (db.prepare('SELECT 1 FROM staff WHERE username = ?').get(username)) V.fail('username', 'That username is taken.');
+  const password = V.password(b.password, 'password', 'Starting password', { name: username });
   const pin = V.pin(b.pin);
   const role = V.oneOf(b.role || 'staff', 'role', 'Role', ['owner', 'staff']);
   if (db.prepare('SELECT pin_hash FROM staff').all().some((s) => checkPin(pin, s.pin_hash))) V.fail('pin', 'Someone already uses that PIN.');
-  db.prepare('INSERT INTO staff(name, pin_hash, role) VALUES (?, ?, ?)').run(name, hashPin(pin), role);
+  db.prepare('INSERT INTO staff(name, username, password_hash, pin_hash, role, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+    .run(name, username, hashPin(password), hashPin(pin), role, nowIso());
   return { ok: true };
 });
 route('PUT', /^\/api\/staff\/(\d+)$/, async ({ req, sess, m }) => {
@@ -732,17 +1000,33 @@ route('PUT', /^\/api\/staff\/(\d+)$/, async ({ req, sess, m }) => {
   const st = mustFind('staff', id, 'Person');
   const name = b.name === undefined ? st.name : V.str(b.name, 'name', 'Name', { required: true, max: 30 });
   if (nameTaken('staff', name, id, false)) V.fail('name', 'Someone already has that name.');
+  const username = b.username === undefined || b.username === '' ? st.username : V.username(b.username);
+  if (username && db.prepare('SELECT 1 FROM staff WHERE username = ? AND id != ?').get(username, id)) V.fail('username', 'That username is taken.');
   const pin = b.pin === undefined || b.pin === '' ? null : V.pin(b.pin);
   if (pin && db.prepare('SELECT id, pin_hash FROM staff WHERE id != ?').all(id).some((s) => checkPin(pin, s.pin_hash))) V.fail('pin', 'Someone already uses that PIN.');
+  const password = b.password === undefined || b.password === '' ? null : V.password(b.password, 'password', 'New password', { name: username || '' });
+  if (password && !username) V.fail('username', 'Give this person a username first.');
   const role = b.role === undefined ? st.role : V.oneOf(b.role, 'role', 'Role', ['owner', 'staff']);
   const active = b.active === undefined ? st.active : (V.bool(b.active, 'active', 'Can sign in') ? 1 : 0);
+  const pending = V.bool(b.approve, 'approve', 'Approve') ? 0 : st.pending;
   if (st.role === 'owner' && (role !== 'owner' || !active)) {
-    const owners = db.prepare("SELECT count(*) AS n FROM staff WHERE role = 'owner' AND active = 1 AND id != ?").get(id).n;
+    const owners = db.prepare("SELECT count(*) AS n FROM staff WHERE role = 'owner' AND active = 1 AND pending = 0 AND id != ?").get(id).n;
     if (owners === 0) V.fail('role', 'Keep at least one active owner.');
   }
-  db.prepare('UPDATE staff SET name = ?, role = ?, active = ?, pin_hash = ? WHERE id = ?').run(
-    name, role, active, pin ? hashPin(pin) : st.pin_hash, id);
-  if (!active) db.prepare('DELETE FROM sessions WHERE staff_id = ?').run(id);
+  db.prepare(`UPDATE staff SET name = ?, username = ?, role = ?, active = ?, pending = ?, pin_hash = ?, password_hash = ?,
+    failed_logins = CASE WHEN ? THEN 0 ELSE failed_logins END, locked_until = CASE WHEN ? THEN NULL ELSE locked_until END WHERE id = ?`).run(
+    name, username, role, active, pending, pin ? hashPin(pin) : st.pin_hash, password ? hashPin(password) : st.password_hash,
+    password ? 1 : 0, password ? 1 : 0, id);
+  if (!active || password) endSessions(id, id === sess.staff_id ? sess.token : '');
+  return { ok: true };
+});
+// Turn down a sign-up request.
+route('DELETE', /^\/api\/staff\/(\d+)$/, ({ sess, m }) => {
+  requireOwner(sess);
+  const id = V.id(m[1], 'id', 'Person');
+  const st = mustFind('staff', id, 'Person');
+  if (!st.pending) V.fail('id', 'Only sign-up requests can be deleted. Switch the person off instead.');
+  db.prepare('DELETE FROM staff WHERE id = ?').run(id);
   return { ok: true };
 });
 
@@ -1283,7 +1567,7 @@ const server = http.createServer(async (req, res) => {
     let sess = null;
     if (!r.open) {
       sess = sessionFrom(req, url);
-      if (!sess) return send(res, 401, { error: 'Please enter your PIN.' });
+      if (!sess) return send(res, 401, { error: 'Please sign in again.' });
     }
     const out = await r.handler({ req, res, url, m, sess });
     if (!r.raw) send(res, 200, out === undefined ? { ok: true } : out);

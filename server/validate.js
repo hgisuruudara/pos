@@ -112,11 +112,11 @@ function date(v, field, label, { required = true } = {}) {
 }
 
 function time(v, field, label) {
-  return str(v, field, label, { required: true, max: 5, pattern: /^([01]\d|2[0-3]):[0-5]\d$/, patternMsg: `${label} must be a time like 23:30.` });
+  return str(typeof v === 'string' ? v.toLowerCase() : v, field, label, { required: true, max: 5, pattern: /^([01]\d|2[0-3]):[0-5]\d$/, patternMsg: `${label} must be a time like 23:30.` });
 }
 
 function email(v, field, label, { required = false } = {}) {
-  return str(v, field, label, { required, max: 120, pattern: /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/, patternMsg: `${label} must be an email address like name@example.com.` });
+  return str(typeof v === 'string' ? v.toLowerCase() : v, field, label, { required, max: 120, pattern: /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/, patternMsg: `${label} must be an email address like name@example.com.` });
 }
 
 function pin(v, field = 'pin', label = 'PIN') {
@@ -128,7 +128,7 @@ function pin(v, field = 'pin', label = 'PIN') {
 }
 
 function username(v, field = 'username', label = 'Username') {
-  return str(v, field, label, {
+  return str(typeof v === 'string' ? v.toLowerCase() : v, field, label, {
     required: true, min: 3, max: 30, pattern: /^[a-z0-9][a-z0-9._-]*$/,
     patternMsg: `${label} can use lowercase letters, numbers, dots, dashes and underscores, and must start with a letter or number.`,
   }).toLowerCase();
