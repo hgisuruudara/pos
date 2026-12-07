@@ -24,27 +24,28 @@ const SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS staff (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, pin_hash TEXT NOT NULL,
-  role TEXT NOT NULL DEFAULT 'staff', active INTEGER NOT NULL DEFAULT 1);
+  role TEXT NOT NULL DEFAULT 'staff' CHECK (role IN ('owner', 'staff')),
+  active INTEGER NOT NULL DEFAULT 1 CHECK (active IN (0, 1)));
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY, staff_id INTEGER NOT NULL, device_id TEXT,
   created_at TEXT, last_seen TEXT);
 CREATE TABLE IF NOT EXISTS devices (
   id TEXT PRIMARY KEY, name TEXT, reg_no INTEGER UNIQUE, last_seen TEXT);
 CREATE TABLE IF NOT EXISTS items (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, price INTEGER NOT NULL,
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL CHECK (length(trim(name)) > 0), price INTEGER NOT NULL CHECK (price >= 0),
   category TEXT NOT NULL DEFAULT 'food', barcode TEXT,
-  allergens TEXT NOT NULL DEFAULT '[]', tax_rate REAL,
+  allergens TEXT NOT NULL DEFAULT '[]', tax_rate REAL CHECK (tax_rate IS NULL OR tax_rate BETWEEN 0 AND 100),
   photo BLOB, photo_type TEXT, photo_v INTEGER NOT NULL DEFAULT 0,
   track_stock INTEGER NOT NULL DEFAULT 0, stock INTEGER NOT NULL DEFAULT 0,
-  start_stock INTEGER NOT NULL DEFAULT 0, low_stock INTEGER NOT NULL DEFAULT 5,
+  start_stock INTEGER NOT NULL DEFAULT 0, low_stock INTEGER NOT NULL DEFAULT 5 CHECK (low_stock >= 0),
   sold_out INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
   sort INTEGER NOT NULL DEFAULT 0, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS addons (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, price INTEGER NOT NULL,
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL CHECK (length(trim(name)) > 0), price INTEGER NOT NULL CHECK (price >= 0),
   categories TEXT NOT NULL DEFAULT '[]', active INTEGER NOT NULL DEFAULT 1,
   sort INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS deals (
-  id INTEGER PRIMARY KEY, name TEXT NOT NULL, price INTEGER NOT NULL,
+  id INTEGER PRIMARY KEY, name TEXT NOT NULL CHECK (length(trim(name)) > 0), price INTEGER NOT NULL CHECK (price >= 0),
   item_ids TEXT NOT NULL DEFAULT '[]', tax_rate REAL,
   sold_out INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS menus (
@@ -55,29 +56,30 @@ CREATE TABLE IF NOT EXISTS events (
   active INTEGER NOT NULL DEFAULT 1, created_at TEXT);
 CREATE TABLE IF NOT EXISTS days (
   id INTEGER PRIMARY KEY, business_date TEXT NOT NULL, event_id INTEGER,
-  opened_at TEXT NOT NULL, opened_by TEXT, opening_float INTEGER NOT NULL DEFAULT 0,
+  opened_at TEXT NOT NULL, opened_by TEXT, opening_float INTEGER NOT NULL DEFAULT 0 CHECK (opening_float >= 0),
   next_order_no INTEGER NOT NULL DEFAULT 1,
   closed_at TEXT, closed_by TEXT, expected_cash INTEGER, counted_cash INTEGER,
   cash_difference INTEGER, close_note TEXT, leftovers TEXT, backup_file TEXT);
 CREATE TABLE IF NOT EXISTS costs (
   id INTEGER PRIMARY KEY, day_id INTEGER NOT NULL, description TEXT NOT NULL,
-  amount INTEGER NOT NULL, created_at TEXT);
+  amount INTEGER NOT NULL CHECK (amount > 0), created_at TEXT);
 CREATE TABLE IF NOT EXISTS sales (
   id TEXT PRIMARY KEY, invoice_no INTEGER UNIQUE, day_id INTEGER NOT NULL,
   order_no INTEGER NOT NULL, order_label TEXT, created_at TEXT NOT NULL, staff_name TEXT,
   device_id TEXT, reg_no INTEGER, customer_name TEXT,
-  subtotal INTEGER NOT NULL, discount_type TEXT, discount_value REAL,
+  subtotal INTEGER NOT NULL CHECK (subtotal >= 0),
+  discount_type TEXT CHECK (discount_type IS NULL OR discount_type IN ('amount', 'percent')), discount_value REAL,
   discount_amount INTEGER NOT NULL DEFAULT 0, discount_note TEXT,
-  total INTEGER NOT NULL, tax_total INTEGER NOT NULL DEFAULT 0, taxes TEXT,
-  payment_method TEXT NOT NULL, tendered INTEGER, change_given INTEGER,
-  status TEXT NOT NULL DEFAULT 'open', ready_at TEXT, collected_at TEXT,
+  total INTEGER NOT NULL CHECK (total >= 0), tax_total INTEGER NOT NULL DEFAULT 0, taxes TEXT,
+  payment_method TEXT NOT NULL CHECK (payment_method IN ('cash', 'card', 'mobile')), tendered INTEGER, change_given INTEGER,
+  status TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'ready', 'collected')), ready_at TEXT, collected_at TEXT,
   refunded INTEGER NOT NULL DEFAULT 0, refund_reason TEXT, refunded_at TEXT,
   refunded_by TEXT, offline INTEGER NOT NULL DEFAULT 0,
   UNIQUE(day_id, order_no));
 CREATE TABLE IF NOT EXISTS sale_lines (
   id INTEGER PRIMARY KEY, sale_id TEXT NOT NULL, kind TEXT NOT NULL,
-  ref_id INTEGER, name TEXT NOT NULL, qty INTEGER NOT NULL,
-  unit_price INTEGER NOT NULL, addons TEXT, note TEXT,
+  ref_id INTEGER, name TEXT NOT NULL, qty INTEGER NOT NULL CHECK (qty > 0),
+  unit_price INTEGER NOT NULL CHECK (unit_price >= 0), addons TEXT, note TEXT,
   free INTEGER NOT NULL DEFAULT 0, line_total INTEGER NOT NULL,
   tax_rate REAL NOT NULL DEFAULT 0, components TEXT, category TEXT);
 CREATE INDEX IF NOT EXISTS idx_sales_day ON sales(day_id);
